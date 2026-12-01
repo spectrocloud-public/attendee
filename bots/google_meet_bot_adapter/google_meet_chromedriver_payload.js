@@ -1,3 +1,21 @@
+// Keeps us on the classic audio pipeline
+const hideReceiverCreateEncodedStreamsSupport = () => {
+    const receiverPrototype = window.RTCRtpReceiver?.prototype;
+
+    if (!receiverPrototype) {
+        return;
+    }
+
+    try {
+        delete receiverPrototype.createEncodedStreams;
+        console.log("RTCRtpReceiver.prototype.createEncodedStreams now reports as unsupported");
+    } catch (error) {
+        console.log("Failed to delete RTCRtpReceiver.prototype.createEncodedStreams", error);
+    }
+};
+
+hideReceiverCreateEncodedStreamsSupport();
+
 // Google Meet uses localstorage to store its preferences. We can use this to disable incoming video.
 const disableIncomingVideoViaLocalStorage = () => {
     const MEET_PREFERENCES_LOCAL_STORAGE_KEY = "meet-preferences";
@@ -935,6 +953,12 @@ class CaptionManager {
     }
 
     singleCaptionSynced(caption) {
+        window.captionActivityReporter?.captionReceived(caption.deviceId);
+
+        if (!window.initialData.collectCaptions) {
+            return;
+        }
+
         this.captions.set(caption.captionId, caption);
         this.ws.sendClosedCaptionUpdate(caption);
     }
@@ -984,8 +1008,14 @@ class UserManager {
         this.currentUserId = null;
         // Track the set of parentDeviceIds (real participant deviceIds) currently screen sharing
         this.activeScreenSharerParentDeviceIds = new Set();
+        // Set once we've reported that another participant muted the bot; cleared when the bot unmutes
+        this.sentBotMediaDeviceStateChangedByOtherParticipant = false;
 
         this.ws = ws;
+    }
+
+    resetSentBotMediaDeviceStateChangedByOtherParticipant() {
+        this.sentBotMediaDeviceStateChangedByOtherParticipant = false;
     }
 
     deviceForStreamIsActive(streamId) {
@@ -1163,6 +1193,23 @@ class UserManager {
         }
 
         this.detectScreenShareChanges();
+        this.detectAudioMuteRequests(newUsersList);
+    }
+
+    detectAudioMuteRequests(users) {
+        if (this.sentBotMediaDeviceStateChangedByOtherParticipant)
+            return;
+
+        for (const user of users) {
+            if (user.isCurrentUser && user.audioMuteRequest?.byDeviceId && user.audioMuteRequest.byDeviceId !== user.deviceId) {
+                this.sentBotMediaDeviceStateChangedByOtherParticipant = true;
+                this.ws.sendJson({
+                    type: 'BotMediaDeviceStateChangedByOtherParticipant',
+                    other_participant_id: user.audioMuteRequest.byDeviceId,
+                    change_type: 'mute_microphone'
+                });
+            }
+        }
     }
 
     detectScreenShareChanges() {
@@ -1240,14 +1287,28 @@ class WebSocketClient {
       PER_PARTICIPANT_VIDEO: 6,
   };
 
+  static MAX_PENDING_JSON_MESSAGES = 1000;
+
   constructor() {
-      const url = `ws://localhost:${window.initialData.websocketPort}`;
-      console.log('WebSocketClient url', url);
-      this.ws = new WebSocket(url);
+      this.wsUrl = `ws://localhost:${window.initialData.websocketPort}`;
+      console.log('WebSocketClient url', this.wsUrl);
+      this.ws = null;
+      this.mediaSendingEnabled = false;
+      // JSON messages sent while the socket is still connecting; flushed on open
+      this.pendingJsonMessages = [];
+  }
+
+  ensureConnected() {
+      if (this.ws !== null) {
+          return;
+      }
+
+      this.ws = new WebSocket(this.wsUrl);
       this.ws.binaryType = 'arraybuffer';
       
       this.ws.onopen = () => {
           console.log('WebSocket Connected');
+          this.flushPendingJsonMessages();
       };
       
       this.ws.onmessage = (event) => {
@@ -1262,7 +1323,6 @@ class WebSocketClient {
           console.log('WebSocket Disconnected');
       };
 
-      this.mediaSendingEnabled = false;
       
       /*
       We no longer need this because we're not using MediaStreamTrackProcessor's
@@ -1363,11 +1423,31 @@ class WebSocketClient {
   }
   
   sendJson(data) {
+      this.ensureConnected();
+      if (this.ws.readyState === WebSocket.CONNECTING) {
+          if (this.pendingJsonMessages.length >= WebSocketClient.MAX_PENDING_JSON_MESSAGES) {
+              console.error('Pending JSON message buffer full, dropping oldest message:', this.pendingJsonMessages.shift());
+          }
+          this.pendingJsonMessages.push(data);
+          return;
+      }
       if (this.ws.readyState !== WebSocket.OPEN) {
           console.error('WebSocket is not connected');
           return;
       }
 
+      this.sendJsonNow(data);
+  }
+
+  flushPendingJsonMessages() {
+      const pending = this.pendingJsonMessages;
+      this.pendingJsonMessages = [];
+      for (const data of pending) {
+          this.sendJsonNow(data);
+      }
+  }
+
+  sendJsonNow(data) {
       try {
           // Convert JSON to string then to Uint8Array
           const jsonString = JSON.stringify(data);
@@ -1401,6 +1481,7 @@ class WebSocketClient {
   }
 
   sendEncodedMP4Chunk(encodedMP4Data) {
+    this.ensureConnected();
     if (this.ws.readyState !== WebSocket.OPEN) {
       console.error('WebSocket is not connected for video chunk send', this.ws.readyState);
       return;
@@ -1427,6 +1508,7 @@ class WebSocketClient {
   }
 
   sendPerParticipantAudio(participantId, audioData) {
+    this.ensureConnected();
     if (this.ws.readyState !== WebSocket.OPEN) {
       console.error('WebSocket is not connected for per participant audio send', this.ws.readyState);
       return;
@@ -1465,6 +1547,7 @@ class WebSocketClient {
   }
 
   sendPerParticipantVideo(participantId, isScreenShare, videoData) {
+    this.ensureConnected();
     if (this.ws.readyState !== WebSocket.OPEN) {
       console.error('WebSocket is not connected for per participant video send', this.ws.readyState);
       return;
@@ -1509,6 +1592,7 @@ class WebSocketClient {
   }
 
   sendMixedAudio(timestamp, audioData) {
+      this.ensureConnected();
       if (this.ws.readyState !== WebSocket.OPEN) {
           console.error('WebSocket is not connected for audio send', this.ws.readyState);
           return;
@@ -1537,6 +1621,7 @@ class WebSocketClient {
   }
 
   sendVideo(timestamp, streamId, width, height, videoData) {
+      this.ensureConnected();
       if (this.ws.readyState !== WebSocket.OPEN) {
           console.error('WebSocket is not connected for video send', this.ws.readyState);
           return;
@@ -1697,6 +1782,13 @@ const messageTypes = [
             { name: 'disabled', fieldNumber: 1, type: 'varint' }
         ]
     },
+    {
+        name: 'CreateMeetingDeviceResponse',
+        fields: [
+            { name: 'joinState', fieldNumber: 4, type: 'varint' }, // 3 or 5 means in lobby
+            { name: 'detectedAsBot', fieldNumber: 36, type: 'varint' }
+        ]
+    },
     // Existing message types
     {
         name: 'UserInfoListResponse',
@@ -1737,9 +1829,16 @@ const messageTypes = [
             { name: 'profilePicture', fieldNumber: 3, type: 'string' },
             { name: 'status', fieldNumber: 4, type: 'varint' }, // in meeting = 1 vs not in meeting = 6. kicked out = 7? denied from lobby = 4?
             { name: 'isCurrentUserString', fieldNumber: 7, type: 'string' }, // Presence of this string indicates that this is the current user. The string itself seems to be a random uuid
+            { name: 'audioMuteRequest', fieldNumber: 12, type: 'message', messageType: 'AudioMuteRequest' },
             { name: 'displayName', fieldNumber: 29, type: 'string' },
             { name: 'parentDeviceId', fieldNumber: 21, type: 'string' }, // if this is present, then this is a screenshare device. The parentDevice is the person that is sharing
             { name: 'isHost', fieldNumber: 34, type: 'varint' } // Presence of this varint indicates that this is the host
+        ]
+    },
+    {
+        name: 'AudioMuteRequest',
+        fields: [
+            { name: 'byDeviceId', fieldNumber: 1, type: 'string' }
         ]
     },
     {
@@ -1879,6 +1978,56 @@ function createMessageDecoder(messageType) {
     };
 }
 
+// Polls the DOM for the notice Meet shows when incoming video is set to audio only.
+// Stops once the notice is found or stop() is called.
+class IncomingVideoDisabledNoticeWatcher {
+    static NOTICE_XPATH = '//*[contains(text(), "Incoming video is set to audio only")]';
+    static CHECK_INTERVAL_MS = 500;
+
+    constructor() {
+        this.noticeFound = false;
+        this.checkInterval = null;
+    }
+
+    start() {
+        if (this.checkInterval || this.noticeFound) return;
+        this.checkInterval = setInterval(() => this.check(), IncomingVideoDisabledNoticeWatcher.CHECK_INTERVAL_MS);
+        this.check();
+    }
+
+    stop() {
+        if (!this.checkInterval) return;
+        clearInterval(this.checkInterval);
+        this.checkInterval = null;
+    }
+
+    check() {
+        try {
+            const noticeElement = document.evaluate(
+                IncomingVideoDisabledNoticeWatcher.NOTICE_XPATH,
+                document,
+                null,
+                XPathResult.FIRST_ORDERED_NODE_TYPE,
+                null
+            ).singleNodeValue;
+
+            if (noticeElement) {
+                console.log("IncomingVideoDisabledNoticeWatcher: found incoming video disabled notice");
+                this.noticeFound = true;
+                this.stop();
+            }
+        } catch (error) {
+            console.log("IncomingVideoDisabledNoticeWatcher: error checking for notice", error);
+        }
+    }
+
+    foundNotice() {
+        return this.noticeFound;
+    }
+}
+
+window.incomingVideoDisabledNoticeWatcher = new IncomingVideoDisabledNoticeWatcher();
+
 const ws = new WebSocketClient();
 window.ws = ws;
 const userManager = new UserManager(ws);
@@ -1918,6 +2067,8 @@ function base64ToUint8Array(base64) {
 }
 
 const syncMeetingSpaceCollectionsUrl = "https://meet.google.com/$rpc/google.rtc.meetings.v1.MeetingSpaceService/SyncMeetingSpaceCollections";
+const createMeetingDeviceUrl = "https://meet.google.com/$rpc/google.rtc.meetings.v1.MeetingDeviceService/CreateMeetingDevice";
+const updateMeetingDeviceUrl = "https://meet.google.com/$rpc/google.rtc.meetings.v1.MeetingDeviceService/UpdateMeetingDevice";
 const userMap = new Map();
 new FetchInterceptor(async (response) => {
     if (response.url === syncMeetingSpaceCollectionsUrl) {
@@ -1928,6 +2079,30 @@ new FetchInterceptor(async (response) => {
         console.log('userInfoList', userInfoList);
         if (userInfoList.length > 0) {
             userManager.newUsersListSynced(userInfoList);
+        }
+    }
+    // Both create and update meeting device requests return the same response type
+    if (response.url === createMeetingDeviceUrl || response.url === updateMeetingDeviceUrl) {
+        if (!response.ok)
+            return;
+        try {
+            const responseText = await response.text();
+            const decodedData = base64ToUint8Array(responseText);
+            const createDeviceResponse = messageDecoders['CreateMeetingDeviceResponse'](decodedData);
+            const placedInLobby = createDeviceResponse.joinState === 3 || createDeviceResponse.joinState === 5;
+            if (!placedInLobby)
+                return;
+            const detected = Boolean(createDeviceResponse.detectedAsBot);
+            window.ws?.sendJson({
+                type: 'DetectedAsBot',
+                responseUrl: response.url,
+                detected,
+            });
+        } catch (error) {
+            window.ws?.sendJson({
+                type: 'Error',
+                message: 'Error decoding meeting device response: ' + error.message
+            });
         }
     }
 });
@@ -2408,13 +2583,15 @@ new RTCInterceptor({
         });
       }
 
-       if (dataChannel.label === 'captions' && window.initialData.collectCaptions) {
+       const wantsCaptionEvents = window.initialData.collectCaptions || window.initialData.sendCaptionActivity;
+
+       if (dataChannel.label === 'captions' && wantsCaptionEvents) {
             dataChannel.addEventListener("message", (captionEvent) => {
                 handleCaptionEvent(captionEvent);
             });
         }
 
-        if (dataChannel.label === 'captions_v2' && window.initialData.collectCaptions) {
+        if (dataChannel.label === 'captions_v2' && wantsCaptionEvents) {
              dataChannel.addEventListener("message", (captionEvent) => {
                  handleCaptionEventV2(captionEvent);
              });
@@ -2526,6 +2703,7 @@ function turnOnMic() {
     if (microphoneButton) {
         console.log("Clicking the microphone button to turn it on");
         microphoneButton.click();
+        window.userManager?.resetSentBotMediaDeviceStateChangedByOtherParticipant();
     } else {
         console.log("Microphone button not found");
     }
@@ -2548,6 +2726,7 @@ function turnOnMicAndCamera() {
     if (microphoneButton) {
         console.log("Clicking the microphone button to turn it on");
         microphoneButton.click();
+        window.userManager?.resetSentBotMediaDeviceStateChangedByOtherParticipant();
     } else {
         console.log("Microphone button not found");
     }
@@ -2603,6 +2782,7 @@ function turnOnMicAndScreenshare() {
     if (microphoneButton) {
         console.log("Clicking the microphone button to turn it on");
         microphoneButton.click();
+        window.userManager?.resetSentBotMediaDeviceStateChangedByOtherParticipant();
     } else {
         console.log("Microphone button not found");
     }
