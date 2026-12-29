@@ -21,6 +21,8 @@ from dataclasses import asdict, dataclass
 import redis
 from django.conf import settings
 
+from bots.redis_utils import redis_key
+
 
 @dataclass(frozen=True)
 class PerParticipantVideoSnapshotRequest:
@@ -72,11 +74,11 @@ class PerParticipantVideoSnapshotStore:
 
     @staticmethod
     def _request_key(bot_id: int) -> str:
-        return f"per_participant_video_snapshot_request:{bot_id}"
+        return redis_key(f"per_participant_video_snapshot_request:{bot_id}")
 
     @staticmethod
     def _result_key(request_id: str) -> str:
-        return f"per_participant_video_snapshot_result:{request_id}"
+        return redis_key(f"per_participant_video_snapshot_result:{request_id}")
 
     def create_request(self, bot_id: int, webcam_resolution: str, screenshare_resolution: str) -> PerParticipantVideoSnapshotRequest | None:
         """Creates a snapshot request for the bot. Returns None if the bot already has a pending or active one."""
