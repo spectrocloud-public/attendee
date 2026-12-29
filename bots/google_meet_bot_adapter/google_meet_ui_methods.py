@@ -712,7 +712,7 @@ class GoogleMeetUIMethods:
             wait_time_seconds=6,
         )
         logger.info("Clicking the more options button...")
-        self.click_element(more_options_button, "more_options_button")
+        self.click_element_and_handle_blocking_elements(more_options_button, "more_options_button")
 
         logger.info("Waiting for the settings list item...")
         settings_list_item = self.locate_element(
@@ -721,7 +721,7 @@ class GoogleMeetUIMethods:
             wait_time_seconds=6,
         )
         logger.info("Clicking the settings list item...")
-        self.click_element(settings_list_item, "settings_list_item")
+        self.click_element_and_handle_blocking_elements(settings_list_item, "settings_list_item")
 
         logger.info("Waiting for the reactions tab...")
         self.locate_element(
@@ -1265,10 +1265,12 @@ class GoogleMeetUIMethods:
 
         # Wait for cookies indicating that we have logged in successfully
         start_waiting_at = time.time()
+        num_cookie_checks = 0
         while not self.has_google_cookies_that_indicate_logged_in(self.driver):
+            num_cookie_checks += 1
             time.sleep(1)
             logger.info(f"Waiting for cookies indicating that we have logged in successfully. Current URL: {self.driver.current_url}")
-            if time.time() - start_waiting_at > 30:
+            if time.time() - start_waiting_at > 30 and num_cookie_checks >= 2:
                 # We'll raise an exception if it's not logged in after 30 seconds
                 logger.warning(f"Login timed out, after 30 seconds, no Google auth cookies were present. Current URL: {self.driver.current_url}")
                 raise UiLoginAttemptFailedException("No Google auth cookies were present", "login_to_google_meet_account")
@@ -1409,7 +1411,7 @@ class GoogleMeetUIMethods:
             wait_time_seconds=6,
         )
         logger.info("Clicking the more options button...")
-        self.click_element(more_options_button, "more_options_button")
+        self.click_element_and_handle_blocking_elements(more_options_button, "more_options_button")
 
         logger.info("Waiting for the settings list item...")
         settings_list_item = self.locate_element(
@@ -1418,7 +1420,7 @@ class GoogleMeetUIMethods:
             wait_time_seconds=6,
         )
         logger.info("Clicking the settings list item...")
-        self.click_element(settings_list_item, "settings_list_item")
+        self.click_element_and_handle_blocking_elements(settings_list_item, "settings_list_item")
 
         logger.info("Waiting for the captions button")
         self.locate_element(

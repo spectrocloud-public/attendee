@@ -19,6 +19,7 @@ from bots.automatic_leave_configuration import AutomaticLeaveConfiguration
 from bots.bot_adapter import BotAdapter
 from bots.bot_controller.bot_websocket_client_manager import BotWebsocketClientManager
 from bots.bot_controller.main_thread_executor import MainThreadExecutor
+from bots.bot_launchers import launcher_for_this_bot
 from bots.bot_sso_utils import create_google_meet_sign_in_session
 from bots.bots_api_utils import BotCreationSource
 from bots.external_callback_utils import get_zoom_tokens
@@ -872,6 +873,7 @@ class BotController:
 
     def __init__(self, bot_id):
         self.bot_in_db = Bot.objects.get(id=bot_id)
+        self.bot_launcher = launcher_for_this_bot()
         self.cleanup_called = False
         self.run_called = False
 
@@ -1108,7 +1110,7 @@ class BotController:
                 play_bot_output_media_stream_callback=self.adapter.webpage_streamer_play_bot_output_media_stream,
                 stop_bot_output_media_stream_callback=self.adapter.webpage_streamer_stop_bot_output_media_stream,
                 on_message_that_webpage_streamer_connection_can_start_callback=self.on_message_that_webpage_streamer_connection_can_start,
-                webpage_streamer_service_hostname=self.bot_in_db.k8s_webpage_streamer_service_hostname(),
+                webpage_streamer_service_hostname=self.bot_launcher.webpage_streamer_hostname(self.bot_in_db),
             )
             self.webpage_streamer_manager.init()
 
@@ -1353,6 +1355,7 @@ class BotController:
             self.adapter.send_chat_message_reaction(
                 message_uuid=reaction_request.chat_message.platform_message_uuid,
                 emoji=reaction_request.emoji,
+                fallback_emoji=reaction_request.fallback_emoji,
                 action=reaction_request.action,
             )
             BotChatMessageReactionRequestManager.set_chat_message_reaction_request_sent(reaction_request)
@@ -1405,8 +1408,8 @@ class BotController:
         return False
 
     def bot_was_restarted_instead_of_terminated(self):
-        # Only relevant for Kubernetes-launched bots
-        if os.getenv("LAUNCH_BOT_METHOD") != "kubernetes":
+        # Only relevant for bots whose launcher can relaunch them
+        if not self.bot_launcher.supports_relaunch:
             return False
 
         if os.getenv("RESTART_PREJOIN_TERMINATED_BOTS", "false") != "true":
@@ -1989,7 +1992,7 @@ class BotController:
             logger.exception("Error saving bot pod logs")
 
     def save_bot_pod_logs_with_no_error_handling(self):
-        if not settings.IS_A_BOT_POD:
+        if not self.bot_launcher.supports_saving_bot_logs_to_dashboard:
             return
 
         if not settings.SAVE_BOT_LOGS_TO_DASHBOARD:
@@ -2233,6 +2236,19 @@ class BotController:
                 self.cleanup()
                 return
 
+            if not self.bot_launcher.supports_relaunch:
+                BotEventManager.create_event(
+                    bot=self.bot_in_db,
+                    event_type=BotEventTypes.FATAL_ERROR,
+                    event_sub_type=BotEventSubTypes.FATAL_ERROR_UI_ELEMENT_NOT_FOUND,
+                    event_metadata={
+                        "blocked_by_platform_repeatedly": True,
+                        "launch_bot_method": self.bot_launcher.method,
+                    },
+                )
+                self.cleanup()
+                return
+
             logger.info("Received message that we were blocked by platform repeatedly, so recreating pod")
             restart_bot_pod.apply_async(args=[self.bot_in_db.id], countdown=settings.BLOCKED_BY_PLATFORM_POD_RESTART_DELAY_SECONDS)
             # Don't do the normal cleanup tasks because we'll be restarting the pod
@@ -2466,6 +2482,13 @@ class BotController:
             # If there are any image media requests, this will start playing them
             # For now the only type of media request is an image, so this will start showing the bot's image
             self.take_action_based_on_image_media_requests_in_db()
+            return
+
+        if message.get("message") == BotAdapter.Messages.RESET_IMAGE_MEDIA_REQUEST:
+            logger.info("Received message to reset image media request")
+            finished_image_request = self.bot_in_db.media_requests.filter(state=BotMediaRequestStates.FINISHED, media_type=BotMediaRequestMediaTypes.IMAGE).order_by("created_at").last()
+            if finished_image_request:
+                BotMediaRequestManager.set_media_request_enqueued(finished_image_request)
             return
 
         if message.get("message") == BotAdapter.Messages.BOT_RECORDING_PERMISSION_GRANTED:

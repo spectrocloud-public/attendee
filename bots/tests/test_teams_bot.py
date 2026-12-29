@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import timedelta
 from logging.handlers import RotatingFileHandler
+from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 from urllib.parse import urlparse
 
@@ -79,6 +80,7 @@ class TestTeamsBot(TransactionTestCase):
     @patch("bots.web_bot_adapter.web_bot_adapter.Display")
     @patch("bots.web_bot_adapter.web_bot_adapter.webdriver.Chrome")
     @patch("bots.bot_controller.bot_controller.S3FileUploader")
+    @patch("bots.teams_bot_adapter.teams_bot_adapter.settings.ENABLE_IMMEDIATE_WEB_BOT_IMAGE_DISPLAY", True)
     def test_join_retry_on_failure(
         self,
         MockFileUploader,
@@ -97,15 +99,21 @@ class TestTeamsBot(TransactionTestCase):
         mock_display = MagicMock()
         MockDisplay.return_value = mock_display
 
+        test_png_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAEklEQVR42mNk+P+/ngEKGHFyAK2mB3vQeaNWAAAAAElFTkSuQmCC")
+        image_blob = MediaBlob.get_or_create_from_blob(project=self.bot.project, blob=test_png_bytes, content_type="image/png")
+        image_request = BotMediaRequest.objects.create(bot=self.bot, media_blob=image_blob, media_type=BotMediaRequestMediaTypes.IMAGE)
+
         # Create bot controller
         controller = BotController(self.bot.id)
 
-        # Set up a side effect that raises an exception on first attempt, then succeeds on second attempt
-        with patch("bots.teams_bot_adapter.teams_ui_methods.TeamsUIMethods.attempt_to_join_meeting") as mock_attempt_to_join:
-            mock_attempt_to_join.side_effect = [
-                UiTeamsBlockingUsException("Teams is blocking us for whatever reason", "test_step"),  # First call fails
-                None,  # Second call succeeds
-            ]
+        # The first attempt shows the bot image before failing, so the retry must show it again in the new driver
+        def attempt_to_join_meeting_side_effect():
+            controller.adapter.ready_to_show_bot_image()
+            if mock_attempt_to_join.call_count == 1:
+                raise UiTeamsBlockingUsException("Teams is blocking us for whatever reason", "test_step")
+
+        with patch("bots.teams_bot_adapter.teams_ui_methods.TeamsUIMethods.attempt_to_join_meeting") as mock_attempt_to_join, patch.object(WebBotAdapter, "send_raw_image") as mock_send_raw_image:
+            mock_attempt_to_join.side_effect = attempt_to_join_meeting_side_effect
 
             # Run the bot in a separate thread since it has an event loop
             bot_thread = threading.Thread(target=controller.run)
@@ -124,6 +132,13 @@ class TestTeamsBot(TransactionTestCase):
 
             # Verify joining succeeded after retry by checking that these methods were called
             self.assertTrue(mock_driver.execute_script.called, "execute_script should be called after successful retry")
+
+            # Verify the image request was reset to enqueued on retry, so the image was shown once per attempt
+            self.assertEqual(mock_send_raw_image.call_count, 2, "send_raw_image should be called once for each join attempt")
+            for call in mock_send_raw_image.call_args_list:
+                self.assertEqual(bytes(call.args[0]), test_png_bytes)
+            image_request.refresh_from_db()
+            self.assertEqual(image_request.state, BotMediaRequestStates.FINISHED)
 
             # Now wait for the thread to finish naturally
             bot_thread.join(timeout=5)  # Give it time to clean up
@@ -354,7 +369,7 @@ class TestTeamsBot(TransactionTestCase):
             self.recording.refresh_from_db()
             self.assertEqual(self.recording.state, RecordingStates.FAILED)
 
-    @patch.dict("os.environ", {"LAUNCH_BOT_METHOD": "kubernetes"})
+    @override_settings(LAUNCH_BOT_METHOD="kubernetes", LAUNCH_BOT_METHOD_FOR_THIS_BOT="kubernetes")
     @patch("bots.web_bot_adapter.web_bot_adapter.Display")
     @patch("bots.web_bot_adapter.web_bot_adapter.webdriver.Chrome")
     @patch("bots.bot_controller.bot_controller.S3FileUploader")
@@ -371,7 +386,7 @@ class TestTeamsBot(TransactionTestCase):
         When a bot is still STAGED, it never started joining (e.g. the pod was terminated early),
         so handle_glib_shutdown() -> bot_was_restarted_instead_of_terminated() schedules a pod
         restart and quits the main loop rather than failing the bot. This only happens for
-        Kubernetes-launched bots, so LAUNCH_BOT_METHOD is patched to "kubernetes".
+        Kubernetes-launched bots, so the bot is treated as launched via "kubernetes".
 
         Flow:
         1. A STAGED bot with a join_at an hour in the future runs, staying STAGED (a main-loop
@@ -461,10 +476,9 @@ class TestTeamsBot(TransactionTestCase):
             )
 
     @override_settings(PREJOIN_LEAVE_OR_MEETING_END_IS_FATAL_ERROR=True)
-    @patch("bots.tasks.restart_bot_pod_task.BotPodCreator")
-    @patch("bots.tasks.restart_bot_pod_task.find_bot_pod_name", return_value="bot-pod")
-    @patch("bots.tasks.restart_bot_pod_task.client.CoreV1Api")
-    @patch("bots.tasks.restart_bot_pod_task.config.load_incluster_config")
+    @patch("bots.bot_launchers.kubernetes_bot_launcher.BotPodCreator")
+    @patch("kubernetes.client.CoreV1Api")
+    @patch("kubernetes.config.load_incluster_config")
     @patch("bots.web_bot_adapter.web_bot_adapter.Display")
     @patch("bots.web_bot_adapter.web_bot_adapter.webdriver.Chrome")
     @patch("bots.bot_controller.bot_controller.S3FileUploader")
@@ -475,7 +489,6 @@ class TestTeamsBot(TransactionTestCase):
         MockDisplay,
         mock_load_incluster_config,
         MockCoreV1Api,
-        mock_find_bot_pod_name,
         MockBotPodCreator,
     ):
         """Test that a leave requested while a joining bot's pod was down still ends the bot.
@@ -492,13 +505,15 @@ class TestTeamsBot(TransactionTestCase):
         from bots.tasks.restart_bot_pod_task import restart_bot_pod
 
         MockCoreV1Api.return_value.read_namespaced_pod.side_effect = k8s_client.ApiException(status=404)
+        MockCoreV1Api.return_value.list_namespaced_pod.return_value = SimpleNamespace(items=[])
         MockBotPodCreator.return_value.create_bot_pod.return_value = {"created": True}
 
         BotEventManager.create_event(self.bot, BotEventTypes.LEAVE_REQUESTED, event_sub_type=BotEventSubTypes.LEAVE_REQUESTED_USER_REQUESTED)
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.state, BotStates.LEAVING)
 
-        restart_bot_pod(self.bot.id)
+        with override_settings(LAUNCH_BOT_METHOD="kubernetes"):
+            restart_bot_pod(self.bot.id)
 
         MockBotPodCreator.return_value.create_bot_pod.assert_called_once()
 
@@ -525,8 +540,9 @@ class TestTeamsBot(TransactionTestCase):
         leave_requested_event = self.bot.bot_events.get(event_type=BotEventTypes.LEAVE_REQUESTED)
         self.assertEqual(len(leave_requested_event.metadata["pod_recreations"]), 1)
 
-    @patch("bots.tasks.restart_bot_pod_task.BotPodCreator")
-    @patch("bots.tasks.restart_bot_pod_task.client.CoreV1Api")
+    @override_settings(LAUNCH_BOT_METHOD="kubernetes")
+    @patch("bots.bot_launchers.kubernetes_bot_launcher.BotPodCreator")
+    @patch("kubernetes.client.CoreV1Api")
     def test_restart_bot_pod_skipped_when_leave_requested_after_bot_joined(self, MockCoreV1Api, MockBotPodCreator):
         """Test that restart_bot_pod does not recreate the pod of a bot that joined the meeting and was then asked to leave,
         since that bot's own pod is handling the leave."""
@@ -2115,12 +2131,13 @@ class TestTeamsBot(TransactionTestCase):
             # Verify wait_for_page_url_to_stabilize ran on the retry (once per join attempt)
             self.assertEqual(mock_wait_for_page_url_to_stabilize.call_count, 2, "Expected wait_for_page_url_to_stabilize to be called once per join attempt")
 
-            # Verify the name typed into the prejoin name input had the "notetaker" keyword
-            # homoglyphized, with the rest of the display name left alone
-            mock_name_input.send_keys.assert_called_once_with("Test \ua4e0\u043et\u0435t\u0430k\u0435r Bot")
+            # Verify the name typed into the prejoin name input had the "notetaker" and "bot"
+            # keywords homoglyphized, with the rest of the display name left alone
+            mock_name_input.send_keys.assert_called_once_with("Test \ua4e0\u043et\u0435t\u0430k\u0435r \u0412\u043et")
             typed_name = mock_name_input.send_keys.call_args[0][0]
             self.assertNotEqual(typed_name, self.bot.name, "Expected the typed display name to differ from the raw bot name")
             self.assertNotIn("notetaker", typed_name.lower(), "Expected the typed display name to no longer match a 'notetaker' keyword search")
+            self.assertNotIn("bot", typed_name.lower(), "Expected the typed display name to no longer match a 'bot' keyword search")
 
             # Verify that the recording was finished
             self.recording.refresh_from_db()
@@ -2256,6 +2273,23 @@ class TestTeamsBot(TransactionTestCase):
             mock_driver.execute_cdp_cmd.side_effect = execute_cdp_cmd_side_effect
 
             # Reset the last check time so the check runs immediately
+            controller.adapter.last_domain_allow_list_violation_check_time = 0
+
+            # A single sighting of the block page could be transient, so the first check doesn't raise
+            self.assertIsNone(controller.adapter.check_domain_allow_list_violation())
+            self.assertTrue(controller.adapter.last_domain_allow_list_violation_check_detected_block)
+
+            # If the page goes away before the next check, the state is reset
+            mock_driver.execute_cdp_cmd.side_effect = None
+            mock_driver.execute_cdp_cmd.return_value = {}
+            controller.adapter.last_domain_allow_list_violation_check_time = 0
+            self.assertIsNone(controller.adapter.check_domain_allow_list_violation())
+            self.assertFalse(controller.adapter.last_domain_allow_list_violation_check_detected_block)
+
+            # Seeing the block page on two consecutive checks means the bot is stuck
+            mock_driver.execute_cdp_cmd.side_effect = execute_cdp_cmd_side_effect
+            controller.adapter.last_domain_allow_list_violation_check_time = 0
+            self.assertIsNone(controller.adapter.check_domain_allow_list_violation())
             controller.adapter.last_domain_allow_list_violation_check_time = 0
 
             # While the bot is still joining, check_domain_allow_list_violation raises an exception
@@ -2757,7 +2791,7 @@ class TestTeamsBot(TransactionTestCase):
         controller = BotController(self.bot.id)
 
         with (
-            patch("bots.bot_controller.bot_controller.settings.IS_A_BOT_POD", True),
+            patch.object(controller.bot_launcher, "supports_saving_bot_logs_to_dashboard", True),
             patch("bots.bot_controller.bot_controller.settings.SAVE_BOT_LOGS_TO_DASHBOARD", True),
             patch("bots.bot_controller.bot_controller.settings.BOT_POD_LOG_FILE_PATH", log_file_path),
             # Keep the debug file in memory so the test doesn't upload to the real storage backend

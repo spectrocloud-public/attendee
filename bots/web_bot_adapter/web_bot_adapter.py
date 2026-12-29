@@ -116,6 +116,7 @@ class WebBotAdapter(BotAdapter):
         self.first_buffer_timestamp_ms_offset = time.time() * 1000
         self.media_sending_enable_timestamp_ms = None
         self.last_domain_allow_list_violation_check_time = time.time()
+        self.last_domain_allow_list_violation_check_detected_block = False
         self.domains_seen_by_domain_allow_list_listener = set()
         self.domains_seen_by_domain_allow_list_listener_where_navigation_failed = set()
         self.domains_seen_by_domain_allow_list_listener_where_domain_was_not_in_allow_list = set()
@@ -164,7 +165,7 @@ class WebBotAdapter(BotAdapter):
             return {
                 "participant_uuid": participant_id,
                 "participant_full_name": self.participants_info[participant_id]["fullName"],
-                "participant_user_uuid": None,
+                "participant_user_uuid": self.participants_info[participant_id].get("deviceUserId"),
                 "participant_is_the_bot": self.participants_info[participant_id]["isCurrentUser"],
                 "participant_is_host": self.participants_info[participant_id].get("isHost", False),
             }
@@ -670,6 +671,11 @@ class WebBotAdapter(BotAdapter):
     def send_login_required_message(self):
         self.send_message_callback({"message": self.Messages.LOGIN_REQUIRED})
 
+    def reset_image_media_request(self):
+        if not settings.ENABLE_IMMEDIATE_WEB_BOT_IMAGE_DISPLAY:
+            return
+        self.send_message_callback({"message": self.Messages.RESET_IMAGE_MEDIA_REQUEST})
+
     def capture_screenshot_and_mhtml_file(self):
         # Take a screenshot and mhtml file of the page, because it is helpful to have for debugging
         current_time = datetime.datetime.now()
@@ -770,9 +776,19 @@ class WebBotAdapter(BotAdapter):
     def add_subclass_specific_chrome_options(self, options):
         pass
 
+    def subclass_specific_chrome_prefs(self):
+        return {}
+
     # By default, we want to disable GPU
     def subclass_specific_use_disable_gpu_chrome_option(self):
         return True
+
+    def subclass_specific_chromedriver_env(self):
+        return {}
+
+    def start_virtual_display(self):
+        self.display = Display(visible=0, size=(1930, 1090), use_xauth=True)
+        self.display.start()
 
     def room_sync_js_library_paths(self, current_dir):
         if self.room_sync_source_participant_configuration:
@@ -895,6 +911,7 @@ class WebBotAdapter(BotAdapter):
             "credentials_enable_service": False,
             "profile.password_manager_enabled": False,
         }
+        prefs.update(self.subclass_specific_chrome_prefs())
         options.add_experimental_option("prefs", prefs)
 
         if settings.MONITOR_DOMAIN_ALLOWLIST_IN_CHROME:
@@ -909,18 +926,21 @@ class WebBotAdapter(BotAdapter):
             self.teardown_driver(graceful_shutdown_fn=self.default_graceful_driver_shutdown)
             self.driver = None
 
+        chromedriver_env = {}
         chrome_timezone = os.getenv("CHROME_TIMEZONE")
         if chrome_timezone:
             logger.info(f"Setting Chrome timezone to {chrome_timezone}")
+            chromedriver_env["TZ"] = chrome_timezone
+        chromedriver_env.update(self.subclass_specific_chromedriver_env())
         service = Service(
             executable_path="/usr/local/bin/chromedriver",
-            env={**os.environ, "TZ": chrome_timezone} if chrome_timezone else None,
+            env={**os.environ, **chromedriver_env} if chromedriver_env else None,
         )
         self.driver = webdriver.Chrome(options=options, service=service)
         self.start_domain_allow_list_listener()
         logger.info(f"web driver server initialized at port {self.driver.service.port}")
 
-        initial_data_code = f"window.initialData = {{websocketPort: {self.websocket_port}, videoFrameWidth: {self.video_frame_size[0]}, videoFrameHeight: {self.video_frame_size[1]}, botName: {json.dumps(self.display_name)}, addClickRipple: {'true' if self.should_create_debug_recording else 'false'}, recordingView: '{self.recording_view}', sendMixedAudio: {'true' if self.add_mixed_audio_chunk_callback else 'false'}, sendPerParticipantAudio: {'true' if self.add_audio_chunk_callback else 'false'}, perParticipantRealtimeVideoConfiguration: {json.dumps(self.per_participant_realtime_video_configuration.to_dict())}, roomSyncSourceParticipantConfiguration: {json.dumps(self.room_sync_source_participant_configuration.to_dict()) if self.room_sync_source_participant_configuration else 'null'}, sendPerParticipantVideo: {'true' if self.add_per_participant_video_frame_callback else 'false'}, collectCaptions: {'true' if self.upsert_caption_callback else 'false'}, sendCaptionActivity: {'true' if self.media_capture_health_signal_callback else 'false'}, recordParticipantSpeechStartStopEvents: {'true' if self.record_participant_speech_start_stop_events else 'false'}}}"
+        initial_data_code = f"window.initialData = {{websocketPort: {self.websocket_port}, videoFrameWidth: {self.video_frame_size[0]}, videoFrameHeight: {self.video_frame_size[1]}, botName: {json.dumps(self.display_name)}, addClickRipple: {'true' if self.should_create_debug_recording else 'false'}, recordingView: '{self.recording_view}', sendMixedAudio: {'true' if self.add_mixed_audio_chunk_callback else 'false'}, sendPerParticipantAudio: {'true' if self.add_audio_chunk_callback else 'false'}, perParticipantRealtimeVideoConfiguration: {json.dumps(self.per_participant_realtime_video_configuration.to_dict())}, roomSyncSourceParticipantConfiguration: {json.dumps(self.room_sync_source_participant_configuration.to_dict()) if self.room_sync_source_participant_configuration else 'null'}, sendPerParticipantVideo: {'true' if self.add_per_participant_video_frame_callback else 'false'}, collectCaptions: {'true' if self.upsert_caption_callback else 'false'}, sendCaptionActivity: {'true' if self.media_capture_health_signal_callback else 'false'}, recordParticipantSpeechStartStopEvents: {'true' if self.record_participant_speech_start_stop_events else 'false'}, muteBotBetweenVoiceAgentTurns: {'true' if os.getenv('ENABLE_VOICE_AGENT_AUTOMUTE') == 'true' else 'false'}}}"
 
         # Get directory of current file
         current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1056,8 +1076,7 @@ class WebBotAdapter(BotAdapter):
         self.display_var_for_debug_recording = os.environ.get("DISPLAY")
         if os.environ.get("DISPLAY") is None:
             # Create virtual display only if no real display is available
-            self.display = Display(visible=0, size=(1930, 1090), use_xauth=True)
-            self.display.start()
+            self.start_virtual_display()
             self.display_var_for_debug_recording = self.display.new_display_var
 
         if self.should_create_debug_recording:
@@ -1086,8 +1105,10 @@ class WebBotAdapter(BotAdapter):
     def repeatedly_attempt_to_join_meeting(self):
         logger.info(f"Trying to join meeting at {self.meeting_url}")
 
-        # Expected exceptions are ones that we expect to happen and are not a big deal, so we only increment num_retries once every three expected exceptions
+        # Expected exceptions are ones that we expect to happen and are not a big deal, so they are tracked separately
+        # from num_retries. After max_expected_exceptions of them we request a pod restart.
         num_expected_exceptions = 0
+        max_expected_exceptions = 5
         num_retries = 0
         max_retries = 3
         authorized_user_not_in_meeting_first_seen_at = None
@@ -1095,6 +1116,7 @@ class WebBotAdapter(BotAdapter):
         while num_retries <= max_retries:
             try:
                 self.init_driver()
+                self.reset_image_media_request()
                 self.attempt_to_join_meeting()
                 logger.info("Successfully joined meeting")
                 break
@@ -1154,20 +1176,14 @@ class WebBotAdapter(BotAdapter):
                 logger.warning(f"Failed to join meeting and the {e.__class__.__name__} exception is infinitely retryable so retrying")
 
             except UiRetryableExpectedException as e:
-                if num_retries >= max_retries:
-                    logger.info(f"Failed to join meeting and the {e.__class__.__name__} exception is retryable but the number of retries exceeded the limit and there were {num_expected_exceptions} expected exceptions, so returning")
-                    self.send_debug_screenshot_message(step=e.step, exception=e, inner_exception=e.inner_exception)
-                    return
-
                 num_expected_exceptions += 1
-                if num_expected_exceptions % 5 == 0:
-                    num_retries += 1
-                    logger.info(f"Failed to join meeting and the {e.__class__.__name__} exception is expected and {num_expected_exceptions} expected exceptions have occurred, so incrementing num_retries. This usually indicates that the meeting has not started yet, so we will restart the pod after {settings.BLOCKED_BY_PLATFORM_POD_RESTART_DELAY_SECONDS} seconds and retry")
+                if num_expected_exceptions >= max_expected_exceptions:
+                    logger.info(f"Failed to join meeting and the {e.__class__.__name__} exception is expected and {num_expected_exceptions} expected exceptions have occurred. This usually indicates that the meeting has not started yet, so we will restart the pod after {settings.BLOCKED_BY_PLATFORM_POD_RESTART_DELAY_SECONDS} seconds and retry")
                     # We're going to start a new pod to see if that fixes the issue
                     self.send_message_callback({"message": self.Messages.BLOCKED_BY_PLATFORM_REPEATEDLY})
                     return
                 else:
-                    logger.info(f"Failed to join meeting and the {e.__class__.__name__} exception is expected so not incrementing num_retries, but {num_expected_exceptions} expected exceptions have occurred")
+                    logger.info(f"Failed to join meeting and the {e.__class__.__name__} exception is expected so retrying, {num_expected_exceptions} expected exceptions have occurred")
 
             except UiRetryableException as e:
                 if num_retries >= max_retries:
@@ -1402,15 +1418,25 @@ class WebBotAdapter(BotAdapter):
             return
         if self.joined_at:
             return
-        if time.time() - self.last_domain_allow_list_violation_check_time < 30:
+        check_interval_seconds = 5 if self.last_domain_allow_list_violation_check_detected_block else 30
+        if time.time() - self.last_domain_allow_list_violation_check_time < check_interval_seconds:
             return
 
         self.last_domain_allow_list_violation_check_time = time.time()
 
-        if self.top_level_page_is_blocked_by_chrome_policy(driver=self.driver):
-            url = self.driver.current_url
-            logger.error(f"Domain allow list violation detected: {url}")
-            raise Exception(f"Domain allow list violation detected: {self.domain_for_history_entry_url(url)}")
+        if not self.top_level_page_is_blocked_by_chrome_policy(driver=self.driver):
+            self.last_domain_allow_list_violation_check_detected_block = False
+            return
+
+        url = self.driver.current_url
+        # The block page can be transient (e.g. a redirect through a blocked domain), so only fail if the bot is stuck on it across two consecutive checks
+        if not self.last_domain_allow_list_violation_check_detected_block:
+            self.last_domain_allow_list_violation_check_detected_block = True
+            logger.warning(f"Domain allow list block page detected, will fail if still present on next check: {url}")
+            return
+
+        logger.error(f"Domain allow list violation detected: {url}")
+        raise Exception(f"Domain allow list violation detected: {self.domain_for_history_entry_url(url)}")
 
     def check_auto_leave_conditions(self) -> None:
         if self.left_meeting:
@@ -1521,7 +1547,7 @@ class WebBotAdapter(BotAdapter):
     def send_chat_message(self, text, to_user_uuid, thread_id=None):
         logger.info("send_chat_message not supported in web bots")
 
-    def send_chat_message_reaction(self, message_uuid, emoji, action):
+    def send_chat_message_reaction(self, message_uuid, emoji, action, fallback_emoji=None):
         logger.info("send_chat_message_reaction not supported in this bot")
 
     # Sub-classes can override this to add class-specific initial data code

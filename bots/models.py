@@ -598,6 +598,7 @@ class ProjectAccess(models.Model):
 class ApiKey(models.Model):
     name = models.CharField(max_length=255)
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="api_keys")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True, related_name="created_api_keys")
 
     OBJECT_ID_PREFIX = "key_"
     object_id = models.CharField(max_length=32, unique=True, editable=False)
@@ -615,13 +616,13 @@ class ApiKey(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     @classmethod
-    def create(cls, project, name):
+    def create(cls, project, name, created_by):
         # Generate a random API key (you might want to adjust the length)
         api_key = get_random_string(length=32)
         # Create hash of the API key
         key_hash = hashlib.sha256(api_key.encode()).hexdigest()
 
-        instance = cls(project=project, name=name, key_hash=key_hash)
+        instance = cls(project=project, name=name, key_hash=key_hash, created_by=created_by)
         instance.save()
 
         # Return both the instance and the plain text key
@@ -1034,6 +1035,9 @@ class Bot(models.Model):
         # Delete all chat messages
         self.chat_messages.all().delete()
 
+        # Delete all chat message requests, since they contain the message text and recipient
+        self.chat_message_requests.all().delete()
+
         # Delete all webhook delivery attempts that have a trigger other than BOT_STATE_CHANGE, since these contain sensitive data
         webhook_delivery_attempts_with_sensitive_data = self.webhook_delivery_attempts.exclude(webhook_trigger_type=WebhookTriggerTypes.BOT_STATE_CHANGE)
         webhook_delivery_attempts_with_sensitive_data.delete()
@@ -1122,6 +1126,11 @@ class Bot(models.Model):
 
     def k8s_pod_cmd(self):
         return ["python", "manage.py", "run_bot", "--botid", str(self.id)]
+
+    def meeting_type(self):
+        from bots.meeting_url_utils import meeting_type_from_url
+
+        return meeting_type_from_url(self.meeting_url)
 
     def cpu_request(self):
         from bots.meeting_url_utils import meeting_type_from_url
@@ -3229,6 +3238,16 @@ class BotMediaRequestManager:
         media_request.state = BotMediaRequestStates.DROPPED
         media_request.save()
 
+    @classmethod
+    def set_media_request_enqueued(cls, media_request: BotMediaRequest):
+        if media_request.state == BotMediaRequestStates.ENQUEUED:
+            return
+        if media_request.state != BotMediaRequestStates.FINISHED:
+            raise ValueError(f"Invalid state transition. Media request {media_request.id} is in state {media_request.get_state_display()}")
+
+        media_request.state = BotMediaRequestStates.ENQUEUED
+        media_request.save()
+
 
 class BotChatMessageRequestStates(models.IntegerChoices):
     ENQUEUED = 1, "Enqueued"
@@ -3299,6 +3318,8 @@ class BotChatMessageReactionRequest(models.Model):
     chat_message = models.ForeignKey("ChatMessage", on_delete=models.CASCADE, related_name="reaction_requests")
 
     emoji = models.CharField(max_length=64, null=False)
+    # Used instead of emoji in meetings that limit chat reactions to a few emoji, when emoji isn't one of them
+    fallback_emoji = models.CharField(max_length=64, null=True, blank=True)
     action = models.CharField(choices=BotChatMessageReactionActions.choices, default=BotChatMessageReactionActions.ADD, null=False)
 
     state = models.IntegerField(

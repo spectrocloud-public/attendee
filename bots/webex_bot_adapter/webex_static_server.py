@@ -4,6 +4,8 @@ import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+from bots.bot_launchers import launcher_for_this_bot
+
 
 class _WebexPageHandler(SimpleHTTPRequestHandler):
     # Whitelist of allowed files
@@ -36,10 +38,10 @@ def start_webex_static_server() -> int:
         except Exception:
             pass
 
-    # Schedule automatic shutdown after an hour if we're not on kubernetes.
+    # Schedule automatic shutdown after an hour if this process may outlive the bot.
     # In kubernetes, the server will be shutdown when the pod dies.
     # With celery, it will keep running after the task finishes.
-    if os.getenv("LAUNCH_BOT_METHOD") != "kubernetes":
+    if launcher_for_this_bot().shuts_down_static_file_servers_after_an_hour:
         timeout_seconds = 60 * 60  # 1 hour
         shutdown_timer = threading.Timer(timeout_seconds, _shutdown)
         shutdown_timer.daemon = True
